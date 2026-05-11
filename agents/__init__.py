@@ -1,7 +1,7 @@
 from agents.tql import TQLAgent
 from agents.tql_ablation import TQLAblationAgent
 from agents.q_transformer import QTransformerAgent
-from agents.pac_fql_actor import PACFQLActorAgent
+from agents.pac_fql_learner import PACFQLActorAgent
 
 
 agents = dict(

@@ -14,16 +14,13 @@ from utils.networks import ActorVectorField, LogParam, SignedExpParam
 
 
 class TransformerBlock(nn.Module):
-    """Transformer block with multi-head attention and feedforward layers."""
     hidden_dim: int
     num_heads: int
     mlp_ratio: int = 4
     dropout_rate: float = 0.1
-
+    
     @nn.compact
     def __call__(self, x, training: bool = False, return_attention_weights: bool = False):
-        # Pre-LayerNorm architecture (more stable)
-        # Multi-head self-attention with pre-norm
         attn_input = nn.LayerNorm()(x)
         if self.hidden_dim % self.num_heads != 0:
             raise ValueError(
@@ -53,8 +50,7 @@ class TransformerBlock(nn.Module):
         attn_output = nn.Dense(self.hidden_dim, name='out')(attn_output)
         attn_out = nn.Dropout(rate=self.dropout_rate, deterministic=not training)(attn_output)
         x = x + attn_out
-
-        # Feed-forward network with pre-norm
+        
         mlp_input = nn.LayerNorm()(x)
         mlp_dim = self.hidden_dim * self.mlp_ratio
         mlp_out = nn.Dense(mlp_dim)(mlp_input)
@@ -62,7 +58,7 @@ class TransformerBlock(nn.Module):
         mlp_out = nn.Dropout(rate=self.dropout_rate, deterministic=not training)(mlp_out)
         mlp_out = nn.Dense(self.hidden_dim)(mlp_out)
         mlp_out = nn.Dropout(rate=self.dropout_rate, deterministic=not training)(mlp_out)
-
+        
         x = x + mlp_out
         if return_attention_weights:
             return x, attention_weights
@@ -70,7 +66,6 @@ class TransformerBlock(nn.Module):
 
 
 class TransformerValue(nn.Module):
-    """Transformer-based value function with continuous state and action inputs."""
     hidden_dim: int = 512
     num_layers: int = 4
     num_heads: int = 8
@@ -78,37 +73,24 @@ class TransformerValue(nn.Module):
     dropout_rate: float = 0.1
     num_ensembles: int = 2
     encoder: Any = None
-    use_modality_embeddings: bool = False  # Whether to use learnable modality embeddings for state/action tokens
-
+    use_modality_embeddings: bool = False
+    
     @nn.compact
     def __call__(self, observations, actions, training: bool = False, return_attention_weights: bool = False):
-        """
-        Args:
-            observations: shape (..., obs_dim)
-            actions: shape (..., action_dim)
-            
-        Returns:
-            Q-values: shape (..., num_ensembles)
-        """
-        # Apply encoder if provided (for visual inputs)
         if self.encoder is not None:
             observations = self.encoder(observations)
-
+        
         batch_shape = observations.shape[:-1]
         obs_dim = observations.shape[-1]
         action_dim = actions.shape[-1]
+        
+        obs_expanded = observations[..., None]
+        action_expanded = actions[..., None]
 
-        # Reshape to treat each dimension as a token: (..., obs_dim, 1)
-        obs_expanded = observations[..., None]  # (..., obs_dim, 1)
-        action_expanded = actions[..., None]    # (..., action_dim, 1)
-
-        # Project each dimension to hidden_dim
         obs_tokens = nn.Dense(self.hidden_dim, name='obs_projection')(obs_expanded)
         action_tokens = nn.Dense(self.hidden_dim, name='action_projection')(action_expanded)
-
-        # Optionally add learnable modality embeddings
+        
         if self.use_modality_embeddings:
-            # Create learnable modality embeddings
             state_type_embed = self.param(
                 'state_type_embed',
                 nn.initializers.normal(stddev=0.02),
@@ -119,41 +101,38 @@ class TransformerValue(nn.Module):
                 nn.initializers.normal(stddev=0.02),
                 (1, self.hidden_dim)
             )
-
-            # Broadcast modality embeddings to match batch dimensions
+            
             state_shape = (1,) * len(batch_shape) + state_type_embed.shape
             state_type_embed_broadcast = jnp.reshape(state_type_embed, state_shape)
             state_type_embed_broadcast = jnp.tile(state_type_embed_broadcast, batch_shape + (obs_dim, 1))
-
+            
             action_shape = (1,) * len(batch_shape) + action_type_embed.shape
             action_type_embed_broadcast = jnp.reshape(action_type_embed, action_shape)
             action_type_embed_broadcast = jnp.tile(action_type_embed_broadcast, batch_shape + (action_dim, 1))
-
-            # Add modality embeddings
+            
             obs_tokens = obs_tokens + state_type_embed_broadcast
             action_tokens = action_tokens + action_type_embed_broadcast
-
-        # Concatenate along sequence dimension
+        
         tokens = jnp.concatenate([obs_tokens, action_tokens], axis=-2)
-
-        # Shape: (..., obs_dim + action_dim, hidden_dim)
         seq_len = obs_dim + action_dim
-
+        
         # Add learnable positional embeddings
         pos_embedding = self.param(
             'pos_embedding',
             nn.initializers.normal(stddev=0.02),
             (seq_len, self.hidden_dim)
         )
-
+        
         # Broadcast positional embeddings to match batch dimensions
         # tokens shape: (..., seq_len, hidden_dim)
         # pos_embedding shape: (seq_len, hidden_dim)
+        # We need to broadcast pos_embedding to (..., seq_len, hidden_dim)
         pos_shape = (1,) * len(batch_shape) + pos_embedding.shape
         pos_embedding_broadcast = jnp.reshape(pos_embedding, pos_shape)
         tokens = tokens + pos_embedding_broadcast
-
-        # Add learnable CLS token for aggregation
+        
+        # Optional: Add learnable CLS token for aggregation
+        # (alternative to mean pooling)
         cls_token = self.param(
             'cls_token',
             nn.initializers.normal(stddev=0.02),
@@ -164,7 +143,7 @@ class TransformerValue(nn.Module):
         cls_token_broadcast = jnp.tile(cls_token_broadcast, batch_shape + (1, 1))
         tokens = jnp.concatenate([cls_token_broadcast, tokens], axis=-2)
         # Shape: (..., seq_len + 1, hidden_dim)
-
+        
         # Apply transformer blocks
         layer_attention_weights = []
         for i in range(self.num_layers):
@@ -180,14 +159,13 @@ class TransformerValue(nn.Module):
                 layer_attention_weights.append(attn_weights)
             else:
                 tokens = block(tokens, training=training)
-
-        # Final layer norm
+        
+        # Final layer norm (standard in transformers)
         tokens = nn.LayerNorm(name='final_ln')(tokens)
-
+        
         # Extract CLS token for prediction (first token)
         cls_output = tokens[..., 0, :]
-
-        # Output heads for ensemble
+        
         q_values = []
         for i in range(self.num_ensembles):
             # Add a small MLP head for each ensemble member
@@ -195,7 +173,7 @@ class TransformerValue(nn.Module):
             q = nn.relu(q)
             q = nn.Dense(1, name=f'q_head_{i}_output')(q)
             q_values.append(q)
-
+        
         q_values = jnp.concatenate(q_values, axis=-1)
         # Shape: (..., num_ensembles)
         if return_attention_weights:
@@ -208,19 +186,20 @@ class TransformerValue(nn.Module):
         return q_values
 
 
+
 class TQLAgent(flax.struct.PyTreeNode):
     """FQL agent with transformer critic and flow matching actors."""
-
+    
     rng: Any
     network: Any
     config: Any = nonpytree_field()
-
+    
     def critic_loss(self, batch, grad_params, rng, step=None):
         """Compute the FQL critic loss (like SAC, includes temperature loss)."""
         rng, sample_rng, dropout_rng = jax.random.split(rng, 3)
         next_actions = self.sample_actions(batch['next_observations'], seed=sample_rng)
         next_actions = jnp.clip(next_actions, -1, 1)
-
+        
         next_qs = self.network.select('target_critic')(
             batch['next_observations'],
             actions=next_actions,
@@ -231,7 +210,8 @@ class TQLAgent(flax.struct.PyTreeNode):
             next_q = next_qs.min(axis=-1)  # (batch_size,)
         else:
             next_q = next_qs.mean(axis=-1)  # (batch_size,)
-
+        
+        
         target_q = batch['rewards'] + self.config['discount'] * batch['masks'] * next_q
         
         use_attention_entropy_loss = bool(self.config['use_attention_entropy_loss'])
@@ -286,7 +266,7 @@ class TQLAgent(flax.struct.PyTreeNode):
             temperature_loss = jnp.asarray(0.0, dtype=q.dtype)
 
         critic_loss = q_loss + attention_entropy_loss + temperature_loss
-
+        
         info = {
             'critic_loss': critic_loss,
             'q_loss': q_loss,
@@ -297,12 +277,13 @@ class TQLAgent(flax.struct.PyTreeNode):
             'q_min': q.min(),
             'target_q_mean': target_q.mean(),
         }
-
+        
         if use_attention_entropy_loss:
+            # Report per-layer diagnostics as scalars (loggers often don't like arrays).
             for i in range(int(temperature.shape[0])):
                 info[f'attention_entropy_coef_layer_{i}_cls'] = temperature[i, 0]
                 info[f'attention_entropy_coef_layer_{i}_other'] = temperature[i, 1]
-        
+        # Always report attention entropy means if we have them (both enabled and disabled modes).
         for i in range(int(attn_entropy_layer_mean.shape[0])):
             info[f'attention_entropy_mean_layer_{i}_cls'] = attn_entropy_layer_mean[i, 0]
             info[f'attention_entropy_mean_layer_{i}_other'] = attn_entropy_layer_mean[i, 1]
@@ -313,7 +294,7 @@ class TQLAgent(flax.struct.PyTreeNode):
         """Compute the FQL actor loss."""
         batch_size, action_dim = batch['actions'].shape
         rng, x_rng, t_rng = jax.random.split(rng, 3)
-
+        
         # BC flow loss
         x_0 = jax.random.normal(x_rng, (batch_size, action_dim))
         x_1 = batch['actions']
@@ -328,7 +309,7 @@ class TQLAgent(flax.struct.PyTreeNode):
 
         if self.config["extraction"] == "implicit":
             return bc_flow_loss, {'bc_flow_loss': bc_flow_loss}
-
+        
         # Distillation loss
         rng, noise_rng = jax.random.split(rng)
         noises = jax.random.normal(noise_rng, (batch_size, action_dim))
@@ -337,7 +318,7 @@ class TQLAgent(flax.struct.PyTreeNode):
             batch['observations'], noises, params=grad_params
         )
         distill_loss = jnp.mean((actor_actions - target_flow_actions) ** 2)
-
+        
         # Q loss
         actor_actions = jnp.clip(actor_actions, -1, 1)
         qs = self.network.select('critic')(
@@ -347,18 +328,19 @@ class TQLAgent(flax.struct.PyTreeNode):
         )
         # qs shape: (batch_size, num_ensembles)
         q = jnp.mean(qs, axis=-1)  # (batch_size,)
+        
         q_loss = -q.mean()
         if self.config['normalize_q_loss']:
             lam = jax.lax.stop_gradient(1 / jnp.abs(q).mean())
             q_loss = lam * q_loss
-
+        
         # Total loss
         actor_loss = bc_flow_loss + self.config['alpha'] * distill_loss + q_loss
-
+        
         # Additional metrics for logging
         actions = self.sample_actions(batch['observations'], seed=rng)
         mse = jnp.mean((actions - batch['actions']) ** 2)
-
+        
         return actor_loss, {
             'actor_loss': actor_loss,
             'bc_flow_loss': bc_flow_loss,
@@ -367,7 +349,7 @@ class TQLAgent(flax.struct.PyTreeNode):
             'q': q.mean(),
             'mse': mse,
         }
-
+    
     @jax.jit
     def total_loss(self, batch, grad_params, rng=None, step=None):
         """Compute the total loss (including temperature loss like SAC).
@@ -380,7 +362,9 @@ class TQLAgent(flax.struct.PyTreeNode):
         """
         info = {}
         rng = rng if rng is not None else self.rng
+        
         rng, actor_rng, critic_rng = jax.random.split(rng, 3)
+        
         critic_loss, critic_info = self.critic_loss(batch, grad_params, critic_rng, step=step)
         for k, v in critic_info.items():
             info[f'critic/{k}'] = v
@@ -388,9 +372,10 @@ class TQLAgent(flax.struct.PyTreeNode):
         actor_loss, actor_info = self.actor_loss(batch, grad_params, actor_rng)
         for k, v in actor_info.items():
             info[f'actor/{k}'] = v
+        
         loss = critic_loss + actor_loss
         return loss, info
-
+    
     def target_update(self, network, module_name):
         """Update the target network."""
         new_target_params = jax.tree_util.tree_map(
@@ -399,7 +384,7 @@ class TQLAgent(flax.struct.PyTreeNode):
             self.network.params[f'modules_target_{module_name}'],
         )
         network.params[f'modules_target_{module_name}'] = new_target_params
-
+    
     @jax.jit
     def update(self, batch, step=None):
         """Update the agent and return a new agent with information dictionary.
@@ -409,12 +394,17 @@ class TQLAgent(flax.struct.PyTreeNode):
             step: Current training step (optional, kept for compatibility but not used).
         """
         new_rng, rng = jax.random.split(self.rng)
+        
         def loss_fn(grad_params):
             return self.total_loss(batch, grad_params, rng=rng, step=step)
+        
         new_network, info = self.network.apply_loss_fn(loss_fn=loss_fn)
+        
         self.target_update(new_network, 'critic')
+        
         return self.replace(network=new_network, rng=new_rng), info
-
+        
+    
     @jax.jit
     def _sample_actions_batch(self, observations, action_seed):
         """Internal method for batched observations."""
@@ -453,18 +443,19 @@ class TQLAgent(flax.struct.PyTreeNode):
             actions = self.network.select('actor_onestep_flow')(observations, noises)
             actions = jnp.clip(actions, -1, 1)
         return actions
-
+    
     def sample_actions(self, observations, seed=None, temperature=1.0):
         """Sample actions from the one-step policy."""
         # Handle seed
         action_seed = seed if seed is not None else jax.random.PRNGKey(0)
+        
         # Check if we need to add batch dimension (this check happens at trace time)
         if observations.ndim == 1:
             observations = observations[None, :]
             actions = self._sample_actions_batch(observations, action_seed)
             return actions[0]
         return self._sample_actions_batch(observations, action_seed)
-
+    
     @jax.jit
     def compute_flow_actions(self, observations, noises):
         """Compute actions from the BC flow model using the Euler method."""
@@ -478,7 +469,7 @@ class TQLAgent(flax.struct.PyTreeNode):
             actions = actions + vels / self.config['flow_steps']
         actions = jnp.clip(actions, -1, 1)
         return actions
-
+    
     @classmethod
     def create(cls, seed, example_batch, config):
         """Create a new agent.
@@ -490,6 +481,7 @@ class TQLAgent(flax.struct.PyTreeNode):
         """
         rng = jax.random.PRNGKey(seed)
         rng, init_rng = jax.random.split(rng, 2)
+        
         ex_observations = example_batch['observations']
         ex_actions = example_batch['actions']
         ex_times = ex_actions[..., :1]
@@ -514,7 +506,7 @@ class TQLAgent(flax.struct.PyTreeNode):
                     "attention_entropy_target must be a (num_layers, 2) nested list/tuple "
                     "[(cls, other) per layer]. Example for num_layers=2: ((3.0, 2.5), (1.0, 0.5))."
                 )
-
+        
         # Define encoders
         encoders = dict()
         if config['encoder'] is not None:
@@ -526,7 +518,7 @@ class TQLAgent(flax.struct.PyTreeNode):
             encoders['critic'] = None
             encoders['actor_bc_flow'] = None
             encoders['actor_onestep_flow'] = None
-
+        
         # Define critic with transformer
         critic_def = TransformerValue(
             hidden_dim=config['hidden_dim'],
@@ -538,7 +530,7 @@ class TQLAgent(flax.struct.PyTreeNode):
             encoder=encoders['critic'],
             use_modality_embeddings=config['use_modality_embeddings'],
         )
-
+        
         # Define actors with original flow matching networks
         actor_bc_flow_def = ActorVectorField(
             hidden_dims=config['actor_hidden_dims'],
@@ -552,7 +544,7 @@ class TQLAgent(flax.struct.PyTreeNode):
             layer_norm=config['actor_layer_norm'],
             encoder=encoders['actor_onestep_flow'],
         )
-
+        
         # Define learnable attention entropy temperature.
         # temp_type options:
         # - 'exp'  : alpha = exp(log_value)  (always positive, exp-like)
@@ -565,7 +557,7 @@ class TQLAgent(flax.struct.PyTreeNode):
             attention_temp_def = SignedExpParam(init_value=attention_temp_init, shape=temp_shape)
         else:
             raise ValueError("temp_type must be one of: 'exp', 'sign'")
-
+        
         network_info = dict(
             critic=(critic_def, (ex_observations, ex_actions)),
             target_critic=(copy.deepcopy(critic_def), (ex_observations, ex_actions)),
@@ -574,22 +566,23 @@ class TQLAgent(flax.struct.PyTreeNode):
             attention_entropy_temperature=(attention_temp_def, ()),
         )
         if encoders['actor_bc_flow'] is not None:
-            # Add actor_bc_flow_encoder to ModuleDict to make it separately callable
             network_info['actor_bc_flow_encoder'] = (encoders['actor_bc_flow'], (ex_observations,))
+        
         networks = {k: v[0] for k, v in network_info.items()}
         network_args = {k: v[1] for k, v in network_info.items()}
+        
         network_def = ModuleDict(networks)
 
         # Initialize with dropout RNG for transformer critic
         init_rng_dict = {'params': init_rng, 'dropout': jax.random.PRNGKey(0)}
         network_params = network_def.init(init_rng_dict, **network_args)['params']
 
-        def make_optimizer(learning_rate, grad_clip=None, optimizer_type='adam', 
+        def make_optimizer(learning_rate, grad_clip=None,
                           weight_decay=0.0, warmup_steps=0, total_steps=None, params=None):
             optimizer_chain = []
             if grad_clip is not None:
                 optimizer_chain.append(optax.clip_by_global_norm(grad_clip))
-            # Warmup cosine decay schedule (applies to all optimizers)
+            
             if warmup_steps > 0:
                 decay_steps = total_steps - warmup_steps
                 lr_schedule = optax.warmup_cosine_decay_schedule(
@@ -601,61 +594,51 @@ class TQLAgent(flax.struct.PyTreeNode):
                 )
             else:
                 lr_schedule = learning_rate
-            if optimizer_type == 'muon':
-                # Use Muon optimizer from local implementation
-                optimizer_chain.append(optax.contrib.muon(learning_rate=lr_schedule))
-            elif optimizer_type == 'adamw':
-                # Weight decay mask (only apply to "main weights"):
-                def should_apply_wd(path, value):
-                    path_str = '/'.join(str(k.key if hasattr(k, 'key') else k) for k in path).lower()
-                    # Exclude input projections to preserve state/action signal
-                    if 'projection' in path_str:
-                        return False
-                    # Standard exclusions
-                    if any(x in path_str for x in ['bias', 'layernorm', 'final_ln', 'pos_embedding', 'cls_token', 'state_type_embed', 'action_type_embed']):
-                        return False
-                    if value.ndim <= 1:
-                        return False
-                    if 'modules_target_' in path_str:
-                        return False
-                    if 'modules_attention_entropy_temperature' in path_str:
-                        return False
-                    return True
+            
+            def should_apply_wd(path, value):
+                path_str = '/'.join(str(k.key if hasattr(k, 'key') else k) for k in path)
+                path_lower = path_str.lower()
+                if 'modules_target_critic' in path_lower:
+                    return False
+                if 'modules_attention_entropy_temperature' in path_lower:
+                    return False
+                if 'raw' in path_lower:
+                    return False
+                if 'bias' in path_lower:
+                    return False
+                if value.ndim <= 1:
+                    return False
+                exclude = ('layernorm', 'final_ln', 'pos_embedding', 'cls_token', 'embed')
+                return not any(x in path_lower for x in exclude)
 
-                mask = jax.tree_util.tree_map_with_path(should_apply_wd, params)
+            mask = jax.tree_util.tree_map_with_path(should_apply_wd, params)
 
-                optimizer_chain.append(
-                    optax.adamw(
-                        learning_rate=lr_schedule,
-                        weight_decay=weight_decay,
-                        mask=mask,
-                    )
+            optimizer_chain.append(
+                optax.adamw(
+                    learning_rate=lr_schedule,
+                    weight_decay=weight_decay,
+                    mask=mask,
                 )
-            elif optimizer_type == 'adam':
-                optimizer_chain.append(optax.adam(learning_rate=lr_schedule))
-            else:
-                raise ValueError(f"Optimizer type {optimizer_type} not supported")
+            )
 
             return optax.chain(*optimizer_chain)
 
-        # Get learning rates (backward compatibility: use lr if critic_lr/actor_lr not present)
         critic_lr = config['critic_lr']
         actor_lr = config['actor_lr']
-
-        # Create separate optimizers for critic and actor
+        
         def make_single_optimizer(lr):
             return make_optimizer(
                 lr,
                 config['critic_grad_clip'] if config['critic_grad_clip'] > 0 else None,
-                optimizer_type=config['optimizer'],
                 weight_decay=config['adamw_weight_decay'],
                 warmup_steps=config['warmup_steps'],
                 total_steps=config['train_steps'],
                 params=network_params
             )
+        
         critic_optimizer = make_single_optimizer(critic_lr)
         actor_optimizer = make_single_optimizer(actor_lr)
-
+        
         # Create parameter masks for multi_transform
         def partition_fn(path, value):
             path_str = '/'.join(str(k.key if hasattr(k, 'key') else k) for k in path)
@@ -663,28 +646,26 @@ class TQLAgent(flax.struct.PyTreeNode):
             # Critic parameters
             if 'modules_critic' in path_lower or 'modules_attention_entropy_temperature' in path_lower:
                 return 'critic'
-            # Actor parameters (everything else that's not target)
             if 'modules_actor' in path_lower:
                 return 'actor'
-            # Default to actor for any other parameters
             return 'actor'
-
+        
         param_labels = jax.tree_util.tree_map_with_path(partition_fn, network_params)
-
+        
         # Create multi-transform optimizer
         network_tx = optax.multi_transform(
             {'critic': critic_optimizer, 'actor': actor_optimizer},
             param_labels,
         )
         network = TrainState.create(network_def, network_params, tx=network_tx)
-
+        
         # Copy to target networks
         params = network.params
         params['modules_target_critic'] = copy.deepcopy(params['modules_critic'])
-
+        
         config['ob_dims'] = ob_dims
         config['action_dim'] = action_dim
-
+        
         return cls(
             rng,
             network=network,
@@ -698,12 +679,11 @@ def get_config():
             agent_name='tql',
             ob_dims=ml_collections.config_dict.placeholder(list),
             action_dim=ml_collections.config_dict.placeholder(int),
-
-            # Training hyperparameters
-            critic_lr=1e-4,  # Learning rate for critic
-            actor_lr=5e-4,  # Learning rate for actor
-            critic_grad_clip=0.0,
-
+            
+            critic_lr=1e-4,
+            actor_lr=5e-4,
+            critic_grad_clip=0.0, 
+            
             batch_size=256,
             discount=0.99,
             tau=0.005,
@@ -713,25 +693,23 @@ def get_config():
             normalize_q_loss=False,
             extraction='fql',
             num_samples=16,
-
-            # Optimizer settings
-            optimizer='adamw',  # 'adam', 'adamw', or 'muon'
-            adamw_weight_decay=0.01,  # Weight decay for AdamW (applied to all params except LayerNorm, embeddings, bias)
-            warmup_steps=10000,  # Number of warmup steps for all optimizers (0 = no warmup)
             
+            optimizer='adamw',
+            adamw_weight_decay=0.01,
+            warmup_steps=10000,
             # Attention entropy temperature and target (learned automatically like SAC)
             use_attention_entropy_loss=True,
-            temp_type='exp',  # 'exp' | 'sign'
+            temp_type='exp',
             attention_entropy_temperature_init=1.0,  # Initial temperature value (exp(0) = 1.0, but can be set to any positive value)
             attention_entropy_temperature_min=-100.0,  # Minimum temperature value
             attention_entropy_temperature_max=100.0,  # Maximum temperature value
             # Target entropy for attention. Required shape: (num_layers, 2) == (layer, {cls, other}).
             attention_entropy_target=((0.0, 0.0), (0.0, 0.0)),  # default matches num_layers=2
-
+            
             # Actor network (original MLP)
             actor_hidden_dims=(512, 512, 512, 512),
             actor_layer_norm=True,
-
+            
             # Critic transformer architecture
             hidden_dim=256,
             num_layers=2,
@@ -739,8 +717,8 @@ def get_config():
             mlp_ratio=4,
             dropout_rate=0.0,
             num_ensembles=2,
-            use_modality_embeddings=True,  # Whether to use learnable modality embeddings for state/action tokens
-
+            use_modality_embeddings=True,
+            
             # Encoder
             encoder=ml_collections.config_dict.placeholder(str),  # Visual encoder name
         )
