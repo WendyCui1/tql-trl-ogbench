@@ -1,4 +1,4 @@
-"""Run the paired TQL and TRL benchmark on OGBench AntMaze Giant."""
+"""Run the paired distributional PAC-FQL and TRL benchmark on OGBench AntMaze Giant."""
 
 import argparse
 from collections import defaultdict
@@ -13,7 +13,7 @@ import sys
 ROOT = Path(__file__).resolve().parent
 ENV_NAME = 'antmaze-giant-navigate-v0'
 CHECKPOINTS = (100_000, 200_000, 400_000)
-METHODS = ('tql', 'trl')
+METHODS = ('pac', 'trl')
 
 
 def write_csv(path, fields, rows):
@@ -48,7 +48,7 @@ def write_summary(output, scores):
     deltas = defaultdict(list)
     for (method, seed, step, goal), rate in sorted(scores.items()):
         groups[method, step, goal].append(100 * rate)
-        if method == 'tql' and ('trl', seed, step, goal) in scores:
+        if method == 'pac' and ('trl', seed, step, goal) in scores:
             deltas[step, goal].append(100 * (rate - scores['trl', seed, step, goal]))
     write_csv(
         output / 'summary.csv',
@@ -57,7 +57,7 @@ def write_summary(output, scores):
     )
     write_csv(
         output / 'paired_delta.csv',
-        ('step', 'goal', 'n_pairs', 'tql_minus_trl_pct_points', 'stderr_pct_points'),
+        ('step', 'goal', 'n_pairs', 'pac_minus_trl_pct_points', 'stderr_pct_points'),
         [(*key, *score_stats(values)) for key, values in sorted(deltas.items())],
     )
     for (method, step, goal), values in sorted(groups.items()):
@@ -89,7 +89,8 @@ def main():
     methods = METHODS if args.method == 'both' else (args.method,)
     seeds = (0,) if args.smoke else args.seeds
     steps = (1, 2, 3) if args.smoke else CHECKPOINTS
-    output = (args.output or ROOT / 'exp' / ('smoke' if args.smoke else ENV_NAME)).expanduser().resolve()
+    run_name = 'pac-vs-trl-smoke' if args.smoke else f'{ENV_NAME}-pac-vs-trl'
+    output = (args.output or ROOT / 'exp' / run_name).expanduser().resolve()
     dataset_path = None
     if args.dataset_dir is not None:
         dataset_path = args.dataset_dir.expanduser().resolve() / f'{ENV_NAME}.npz'

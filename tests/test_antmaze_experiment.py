@@ -4,12 +4,12 @@ from pathlib import Path
 
 import numpy as np
 
-from run_antmaze import CHECKPOINTS, ENV_NAME, read_scores, write_summary
-from tql_goal import condition_batch
+from run_antmaze import CHECKPOINTS, ENV_NAME, METHODS, read_scores, write_summary
+from pac_goal import condition_batch
 
 
 class AntMazeExperimentTest(unittest.TestCase):
-    def test_tql_routes_actor_and_critic_goals_separately(self):
+    def test_pac_routes_actor_and_critic_goals_separately(self):
         batch = dict(
             observations=np.array([[1, 2]], dtype=np.float32),
             next_observations=np.array([[3, 4]], dtype=np.float32),
@@ -30,6 +30,32 @@ class AntMazeExperimentTest(unittest.TestCase):
     def test_environment_and_checkpoints(self):
         self.assertEqual(ENV_NAME, 'antmaze-giant-navigate-v0')
         self.assertEqual(CHECKPOINTS, (100_000, 200_000, 400_000))
+
+    def test_default_pac_critic_preserves_distinct_equal_mean_targets(self):
+        import jax.numpy as jnp
+        from agents.pac_fql_learner import PACFQLActorAgent
+        from train_antmaze import make_config
+
+        self.assertEqual(METHODS, ('pac', 'trl'))
+        agent_class, config = make_config('pac', steps=3, batch_size=None, smoke=True)
+        self.assertTrue(issubclass(agent_class, PACFQLActorAgent))
+        self.assertEqual(config.num_atoms, 201)
+        example = dict(
+            observations=np.zeros((1, 3), dtype=np.float32),
+            value_goals=np.zeros((1, 3), dtype=np.float32),
+            actions=np.zeros((1, 2), dtype=np.float32),
+        )
+        agent = agent_class.create(0, example, config)
+        probabilities = jnp.zeros((2, config.num_atoms))
+        probabilities = probabilities.at[0, 100].set(1.0)
+        probabilities = probabilities.at[1, jnp.array([80, 120])].set(0.5)
+        continuing = agent.project_categorical(probabilities, jnp.full(2, -1.0), jnp.full(2, config.discount))
+        np.testing.assert_allclose(continuing.sum(axis=-1), 1.0)
+        means = continuing @ agent.support()
+        np.testing.assert_allclose(means[0], means[1], rtol=1e-6)
+        self.assertFalse(np.allclose(continuing[0], continuing[1]))
+        terminal = agent.project_categorical(probabilities, jnp.zeros(2), jnp.zeros(2))
+        np.testing.assert_allclose(terminal[:, -1], 1.0)
 
     def test_evaluation_reset_pairs_global_noise_without_advancing_training_rng(self):
         import gymnasium as gym
@@ -56,13 +82,13 @@ class AntMazeExperimentTest(unittest.TestCase):
     def test_summary_pairs_the_same_seed_and_step(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)
-            for method, seed, value in [('tql', 0, 0.4), ('tql', 1, 0.8), ('trl', 0, 0.1)]:
+            for method, seed, value in [('pac', 0, 0.4), ('pac', 1, 0.8), ('trl', 0, 0.1)]:
                 path = output / method / f'seed-{seed}'
                 path.mkdir(parents=True)
                 (path / 'eval.csv').write_text(
                     f'step,goal,success_rate,episodes\n100000,overall,{value},5\n'
                 )
-            records = read_scores(output, ('tql', 'trl'), (0, 1), CHECKPOINTS)
+            records = read_scores(output, METHODS, (0, 1), CHECKPOINTS)
             write_summary(output, records)
             lines = (output / 'paired_delta.csv').read_text().splitlines()
             self.assertEqual(len(lines), 2)

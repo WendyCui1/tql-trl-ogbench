@@ -9,24 +9,30 @@ import time
 
 from run_antmaze import CHECKPOINTS, ENV_NAME, METHODS, ROOT
 
+DISCOUNT = 0.995
+
 
 def make_config(method, steps, batch_size, smoke):
-    if method == 'tql':
-        from agents.tql import get_config
-        from tql_goal import GoalTQLAgent
+    if method == 'pac':
+        from agents.pac_fql_learner import get_config
+        from pac_goal import GoalPACAgent
 
         config = get_config()
+        # Goal relabeling uses rewards in {-1, 0}, so the support covers every discounted return.
+        min_return = -1.0 / (1.0 - DISCOUNT)
         config.update(dict(
             train_steps=steps,
-            hidden_dim=512,
-            num_heads=16,
+            hidden_dim=320,
+            num_latents=32,
             alpha=300.0,
-            attention_entropy_target=((3.0, 3.0), (2.5, 2.5)),
+            v_min=min_return,
+            v_max=0.0,
+            num_atoms=round(-min_return) + 1,
         ))
         config.dataset = dict(value_p_curgoal=0.2, value_p_trajgoal=0.5, value_p_randomgoal=0.3)
         if smoke:
-            config.update(dict(hidden_dim=32, num_heads=2, actor_hidden_dims=(32, 32), warmup_steps=0))
-        agent_class = GoalTQLAgent
+            config.update(dict(hidden_dim=32, num_heads=2, num_latents=4, actor_hidden_dims=(32, 32), warmup_steps=0))
+        agent_class = GoalPACAgent
     else:
         # TRL and TQL use different top-level agents and utils packages.
         # Each worker imports only the packages for its method.
@@ -45,7 +51,7 @@ def make_config(method, steps, batch_size, smoke):
             config.update(dict(actor_hidden_dims=(32, 32), value_hidden_dims=(32, 32)))
         agent_class = TRLAgent
 
-    config.discount = 0.995
+    config.discount = DISCOUNT
     config.dataset.update(dict(actor_p_trajgoal=1.0, actor_p_randomgoal=0.0, actor_geom_sample=False))
     if smoke:
         config.batch_size = 8
@@ -71,8 +77,8 @@ def evaluate(agent, env, method, seed, episodes, smoke):
     import jax
     import numpy as np
 
-    if method == 'tql':
-        from tql_goal import with_goal
+    if method == 'pac':
+        from pac_goal import with_goal
 
     task_infos = env.unwrapped.task_infos
     if len(task_infos) != 5:
@@ -90,7 +96,7 @@ def evaluate(agent, env, method, seed, episodes, smoke):
             length = 0
             while not done:
                 rng, key = jax.random.split(rng)
-                if method == 'tql':
+                if method == 'pac':
                     action = agent.sample_actions(with_goal(obs, goal), seed=key)
                 else:
                     action = agent.sample_actions(obs, goals=goal, seed=key, temperature=0.0)

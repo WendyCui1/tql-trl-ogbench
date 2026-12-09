@@ -5,7 +5,7 @@
 
 ## Multi-goal AntMaze Giant benchmark
 
-The TQL vs. TRL experiment and run commands are in [ANTMAZE.md](ANTMAZE.md).
+The distributional PAC-FQL vs. TRL experiment and run commands are in [ANTMAZE.md](ANTMAZE.md).
 
 ## Overview
 

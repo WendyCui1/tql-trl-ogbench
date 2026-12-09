@@ -1,8 +1,8 @@
-"""Condition the upstream TQL critic and actors on an OGBench goal."""
+"""Condition the upstream PAC-FQL critic and actors on an OGBench goal."""
 
 import jax.numpy as jnp
 
-from agents.tql import TQLAgent
+from agents.pac_fql_learner import PACFQLActorAgent
 
 
 def with_goal(observations, goals):
@@ -19,7 +19,7 @@ def condition_batch(batch, goal_key, *, bootstrap=False):
     return conditioned
 
 
-class GoalTQLAgent(TQLAgent):
+class GoalPACAgent(PACFQLActorAgent):
     @classmethod
     def create(cls, seed, example_batch, config):
         return super().create(seed, condition_batch(example_batch, 'value_goals'), config)
