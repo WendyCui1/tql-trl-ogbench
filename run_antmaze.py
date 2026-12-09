@@ -70,7 +70,7 @@ def write_summary(output, scores):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--method', choices=('both', *METHODS), default='both')
-    parser.add_argument('--seeds', nargs='+', type=int, default=(0, 1, 2))
+    parser.add_argument('--seeds', nargs='+', type=int, default=(0,), help='Training seeds (default: 0).')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--dataset-dir', type=Path, help='Directory containing the official train and val NPZ files.')
     parser.add_argument('--eval-episodes', type=int, default=15, help='Episodes per goal at each checkpoint.')
