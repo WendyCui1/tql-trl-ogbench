@@ -3,6 +3,10 @@
 <img src="assets/scale.png" width="100%">
 
 
+## Multi-goal AntMaze Giant benchmark
+
+The TQL vs. TRL experiment and run commands are in [ANTMAZE.md](ANTMAZE.md).
+
 ## Overview
 
 TQL unlocks scaling of value functions with transformers by preventing attention collapse. 
